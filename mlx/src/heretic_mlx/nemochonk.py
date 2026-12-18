@@ -6,9 +6,14 @@ Output: Token logits, projection inputs and outputs, or greedy completions.
 Note: All causal keys fit in the sparse attention budget at up to 2048 tokens.
 """
 
+import hashlib
 import json
+import os
+import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 
 import mlx.core as mx
 from mlx import nn
@@ -22,6 +27,12 @@ PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM
 LIMIT = 2048
 EPS = 1e-5
 BF = mx.bfloat16
+HEAD_PATH = (
+    "~/.local/state/mac-serve-mistral/src/src/plugins/nemochonk/kernels/"
+    "lm_head_f32.metal"
+)
+HEAD_SHA256 = "0b87b375366a8a6e167fcef55c5636d046c70f804bde54b139b53ab4453118df"
+HeadKernel = Callable[..., list[mx.array]]
 CHAT = (
     "<s>{% for m in messages %}"
     "{% if m.role == 'system' %}[SYSTEM_PROMPT]{{m.content}}[/SYSTEM_PROMPT]"
@@ -36,10 +47,15 @@ State = tuple[mx.array, mx.array]
 
 @dataclass
 class Cache:
-    """Keep the convolution and recurrent states or the keys and values per block."""
+    """
+    Purpose: Keep the state for one batch of autoregressive requests.
+    Input: Each block's state and the current sequence length.
+    Output: State for the next token and an optional wide-batch FP32 weight.
+    """
 
     offset: int = 0
     states: list[State] = field(default_factory=list)
+    wide_output_AD: mx.array | None = None
 
 
 class NemoChonk(nn.Module):
@@ -58,7 +74,10 @@ class NemoChonk(nn.Module):
                 self.layers.append(_Block(weights, index))
         self.read_C = _read_gate(weights["wide_residual_readout.read_logit"])
         self.norm_D = weights["norm.weight"]
-        self.output_AD = weights["output.weight"].astype(mx.float32)
+        self.output_AD = weights["output.weight"]
+        self._head = _load_head(self.output_AD)
+        if self._head is None:
+            self.output_AD = self.output_AD.astype(mx.float32)
 
     def __call__(
         self,
@@ -102,7 +121,24 @@ class NemoChonk(nn.Module):
         if ends_B is not None:
             streams_BLCD = streams_BLCD[mx.arange(batch), ends_B][:, None]
         out_BLD = _read(streams_BLCD, self.read_C, self.norm_D)
-        return out_BLD.astype(mx.float32) @ self.output_AD.T
+        return self._logits(out_BLD, cache)
+
+    def _logits(self, x_BLD: mx.array, cache: Cache | None) -> mx.array:
+        """
+        Purpose: Use Metal for supported decode batches and preserve FP32 KL scores.
+        Input: The final residual readout and an optional generation cache.
+        Output: One vocabulary distribution per selected position.
+        """
+        weight_AD = self.output_AD
+        if cache is not None and self._head is not None:
+            if len(x_BLD) <= 16 and x_BLD.shape[1] == 1:
+                return _vocabulary(self._head, x_BLD, weight_AD)
+            if len(x_BLD) > 16:
+                # Avoid a 3 GiB conversion on every decode step.
+                if cache.wide_output_AD is None:
+                    cache.wide_output_AD = weight_AD.astype(mx.float32)
+                weight_AD = cache.wide_output_AD
+        return x_BLD.astype(mx.float32) @ weight_AD.astype(mx.float32).T
 
     def generate(self, prompts: list[list[int]], max_tokens: int) -> list[list[int]]:
         """
@@ -120,22 +156,32 @@ class NemoChonk(nn.Module):
         cache = Cache()
         answers = [[] for _ in prompts]
         done = [False] * len(prompts)
-        for _ in range(max_tokens):
-            logits_BLA = self(
-                tokens_BL, cache=cache, padding_B=padding_B, ends_B=ends_B
-            )
-            tokens_BL = mx.argmax(logits_BLA, axis=-1)
-            mx.eval(tokens_BL, cache.states)
-            step = tokens_BL[:, 0].tolist()
-            assert isinstance(step, list)
-            for i, token in enumerate(step):
-                if token == 2:
-                    done[i] = True
-                if not done[i]:
-                    answers[i].append(token)
-            if all(done):
-                break
-            ends_B = None
+        pending_B = None
+        # Submit the next GPU step before the host reads the previous token.
+        # One final iteration drains the last result without a new forward pass.
+        for index in range(max_tokens + 1):
+            next_B = None
+            if index < max_tokens:
+                logits_BLA = self(
+                    tokens_BL, cache=cache, padding_B=padding_B, ends_B=ends_B
+                )
+                next_B = mx.argmax(logits_BLA[:, 0], axis=-1)
+                mx.async_eval(next_B, cache.states)
+                tokens_BL = next_B[:, None]
+                ends_B = None
+            if pending_B is not None:
+                step = pending_B.tolist()
+                assert isinstance(step, list)
+                for i, token in enumerate(step):
+                    if token == 2:
+                        done[i] = True
+                    if not done[i]:
+                        answers[i].append(token)
+                if all(done):
+                    if next_B is not None:
+                        mx.eval(next_B, cache.states)
+                    break
+            pending_B = next_B
         return answers
 
 
@@ -198,6 +244,72 @@ def load_nemochonk(
     model.eval()
     mx.eval(model.parameters())
     return model, tokenizer
+
+
+def _load_head(weight_AD: mx.array) -> HeadKernel | None:
+    """
+    Purpose: Reuse the local mlx-serve vocabulary kernel on supported hardware.
+    Input: The checkpoint output matrix and optional HERETIC_MLX_LM_HEAD path.
+    Output: The verified Metal kernel or None for the standard MLX projection.
+    Note: Only compile the exact source with the tested argument and tile layout.
+    """
+    location = os.environ.get("HERETIC_MLX_LM_HEAD", HEAD_PATH)
+    if (
+        not location
+        or weight_AD.dtype != BF
+        or weight_AD.shape != (262144, 3072)
+        or not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+    ):
+        return None
+    path = Path(location).expanduser()
+    if not path.is_file():
+        return None
+    source = path.read_bytes()
+    if hashlib.sha256(source).hexdigest() != HEAD_SHA256:
+        warnings.warn(f"Unknown vocabulary kernel at {path}. Using MLX.", stacklevel=2)
+        return None
+    kernel = mx.fast.metal_kernel(
+        name="heretic_lm_head_f32",
+        input_names=["x", "w"],
+        output_names=["out"],
+        source=source.decode(),
+    )
+    assert callable(kernel)
+    return cast(HeadKernel, kernel)
+
+
+def _vocabulary(kernel: HeadKernel, x_BLD: mx.array, weight_AD: mx.array) -> mx.array:
+    """
+    Purpose: Project a single position per row with the mlx-serve Metal kernel.
+    Input: BF16 hidden states and the original BF16 vocabulary matrix.
+    Output: FP32 logits. Each workgroup processes up to eight prompts at once.
+    """
+    batch, length, width = x_BLD.shape
+    assert length == 1 and 1 <= batch <= 16 and width == weight_AD.shape[1]
+    assert x_BLD.dtype == weight_AD.dtype == BF
+    vocab = weight_AD.shape[0]
+    # Match mlx-serve's matvecTile for large vocabularies.
+    sn, tm = (4, 4) if batch <= 2 else (8, 2)
+    rt = min(batch, 8)
+    rows_per_group = 4 * (32 // sn) * tm
+    groups = (vocab + rows_per_group - 1) // rows_per_group
+    return kernel(
+        inputs=[x_BLD, weight_AD],
+        template=[
+            ("T", BF),
+            ("V", vocab),
+            ("D", width),
+            ("R", batch),
+            ("RT", rt),
+            ("SN", sn),
+            ("TM", tm),
+        ],
+        grid=(groups * 128, 1, (batch + rt - 1) // rt),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(batch, 1, vocab)],
+        output_dtypes=[mx.float32],
+    )[0]
 
 
 class _Block(nn.Module):
@@ -300,18 +412,27 @@ class _Experts(_Dense):
         Purpose: Compute the contribution from the selected experts in latent space.
         Input: The streams before attention.
         Output: One projected vector per token.
-        Note: Router bias affects selection only. The sigmoid scores set the weights.
         """
         x_BLD = _read(streams_BLCD, self.read_C, self.norm_D)
-        scores_BLE = mx.sigmoid(x_BLD.astype(mx.float32) @ self.gate_ED.T)
-        ids_BLN = mx.argsort(-(scores_BLE + self.bias_E), axis=-1)[..., :10]
-        scores_BLN = mx.take_along_axis(scores_BLE, ids_BLN, axis=-1)
-        weights_BLN = scores_BLN / scores_BLN.sum(axis=-1, keepdims=True) * 3.16
+        ids_BLN, weights_BLN = self._route(x_BLD)
         x_BLR = x_BLD @ self.down_RD.T
         hidden_BLNJ = _gather(x_BLR[..., None, :], self.w1_experts, ids_BLN)
         y_BLNR = _gather(_relu2(hidden_BLNJ, routed=True), self.w2_experts, ids_BLN)
         y_BLR = mx.sum(y_BLNR * weights_BLN[..., None], axis=-2).astype(BF)
         return self.routed_expert_up_proj(mx.fast.rms_norm(y_BLR, self.norm_R, EPS))
+
+    def _route(self, x_BLD: mx.array) -> tuple[mx.array, mx.array]:
+        """
+        Purpose: Select the ten experts for each token.
+        Input: The normalized shortcut input.
+        Output: Expert indices and normalized sigmoid weights.
+        Note: Router bias affects selection only.
+        """
+        scores_BLE = mx.sigmoid(x_BLD.astype(mx.float32) @ self.gate_ED.T)
+        ids_BLN = mx.argsort(-(scores_BLE + self.bias_E), axis=-1)[..., :10]
+        scores_BLN = mx.take_along_axis(scores_BLE, ids_BLN, axis=-1)
+        weights_BLN = scores_BLN / scores_BLN.sum(axis=-1, keepdims=True) * 3.16
+        return ids_BLN, weights_BLN
 
 
 class _Delta(nn.Module):

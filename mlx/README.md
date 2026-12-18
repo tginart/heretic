@@ -106,6 +106,36 @@ print(tokenizer.decode(answer, skip_special_tokens=True))
 PYTHON
 ```
 
+### Faster generation and profiling
+
+The Mistral decoder queues one MLX step ahead while Python checks the previous
+tokens for EOS. If the entire batch ends early, it can compute and discard one
+extra step. It still stops each response at its first EOS.
+
+On a Mac with the matching `mlx-serve` source, Heretic uses its
+`lm_head_f32.metal` vocabulary projection for cached generation at batch sizes
+1 through 16. The kernel reads the original BF16 weights and computes FP32
+logits. A different reduction order can affect nearly tied tokens. KL scoring
+and other uncached calls retain the original FP32 matrix product.
+
+The decoder looks for the local source at
+`~/.local/state/mac-serve-mistral/src/src/plugins/nemochonk/kernels/lm_head_f32.metal`.
+Set `HERETIC_MLX_LM_HEAD` to the file path for another checkout, or to an empty
+string to disable it. Only the tested source digest enables the kernel. If the
+file is absent or differs, the decoder uses standard MLX. Heretic does not
+download or distribute this kernel.
+
+To profile the first evaluation batch of a saved study, run
+
+```sh
+PYTHONPATH=src python benchmarks/profile_nemochonk.py runs/mistral5
+```
+
+The [profiler](benchmarks/profile_nemochonk.py) captures inputs during prefill
+and one cached decode step. It replays each stage across all layers, with one
+warm-up and nine timed runs. The median includes MLX dispatch and synchronization.
+The full branch timings include their component stages. Do not sum the rows.
+
 ## Configuration
 
 The CLI accepts `--config PATH`, then falls back to `HERETIC_CONFIG_FILE`,

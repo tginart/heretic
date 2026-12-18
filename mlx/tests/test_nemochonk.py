@@ -5,8 +5,11 @@ Input: Small synthetic weights and random delta update tensors.
 Output: Tests for recurrence, MoE, cache, batch padding and projection selection.
 """
 
+import os
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import mlx.core as mx
 import numpy as np
@@ -75,6 +78,43 @@ class DecoderTests(unittest.TestCase):
             [self.model.generate([row], 3)[0] for row in prompts],
         )
 
+    def test_async_drains_and_stops_each_row_at_eos(self) -> None:
+        prompts = [[1, 3], [5]]
+        # The first row ends at once. The last submission is speculative.
+        steps = [
+            mx.array([[2], [7]]),
+            mx.array([[6], [4]]),
+            mx.array([[8], [2]]),
+            mx.array([[9], [9]]),
+        ]
+        logits = [mx.eye(10)[ids_BL] for ids_BL in steps]
+        with patch.object(nemo.NemoChonk, "__call__", side_effect=logits) as forward:
+            self.assertEqual(self.model.generate(prompts, 9), [[], [7, 4]])
+            self.assertEqual(forward.call_count, 4)
+        with patch.object(nemo.NemoChonk, "__call__", side_effect=logits) as forward:
+            self.assertEqual(self.model.generate(prompts, 1), [[], [7]])
+            self.assertEqual(forward.call_count, 1)
+        self.assertEqual(self.model.generate(prompts, 0), [[], []])
+
+    def test_reference_logits_and_unsupported_batches_skip_metal(self) -> None:
+        self.model._head = Mock(side_effect=AssertionError("Unexpected Metal call"))
+        self.model.output_AD = self.model.output_AD.astype(nemo.BF)
+        tokens_BL = mx.array([[1, 3, 4]])
+        full_BLA = self.model(tokens_BL)
+        last_BLA = self.model(tokens_BL, ends_B=mx.array([2]))
+        self.assertEqual(full_BLA.dtype, mx.float32)
+        np.testing.assert_allclose(full_BLA[:, -1:], last_BLA, atol=1e-5)
+        self.model(tokens_BL, cache=nemo.Cache())
+        cache = nemo.Cache()
+        tokens_BL = mx.ones((17, 1), dtype=mx.int32)
+        self.model(tokens_BL, cache=cache)
+        weight_AD = cache.wide_output_AD
+        assert weight_AD is not None
+        self.assertEqual(weight_AD.dtype, mx.float32)
+        self.model(tokens_BL, cache=cache)
+        self.assertIs(cache.wide_output_AD, weight_AD)
+        self.model._head.assert_not_called()
+
     def test_projection_paths_and_right_padding(self) -> None:
         targets = projections(self.model)
         self.assertEqual(
@@ -112,6 +152,39 @@ class DecoderTests(unittest.TestCase):
         np.testing.assert_allclose(
             actual_BLNO.astype(mx.float32), expected_BLNO.astype(mx.float32), atol=0.02
         )
+
+
+class VocabularyTests(unittest.TestCase):
+    def test_tile_geometry(self) -> None:
+        weight_AD = mx.zeros((262144, 3072), nemo.BF)
+        for batch, groups, depth in [
+            (1, 2048, 1),
+            (2, 2048, 1),
+            (4, 8192, 1),
+            (8, 8192, 1),
+            (9, 8192, 2),
+            (16, 8192, 2),
+        ]:
+            with self.subTest(batch=batch):
+                kernel = Mock(return_value=[mx.zeros((batch, 1, 262144))])
+                nemo._vocabulary(kernel, mx.zeros((batch, 1, 3072), nemo.BF), weight_AD)
+                args = kernel.call_args.kwargs
+                self.assertEqual(args["grid"], (groups * 128, 1, depth))
+                self.assertEqual(args["output_shapes"], [(batch, 1, 262144)])
+                self.assertEqual(args["output_dtypes"], [mx.float32])
+                self.assertEqual(dict(args["template"])["RT"], min(batch, 8))
+
+    def test_disabled_missing_or_unrecognized_kernel(self) -> None:
+        weight_AD = mx.zeros((262144, 3072), nemo.BF)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "head.metal"
+            with patch.dict(os.environ, HERETIC_MLX_LM_HEAD=""):
+                self.assertIsNone(nemo._load_head(weight_AD))
+            with patch.dict(os.environ, HERETIC_MLX_LM_HEAD=str(source)):
+                self.assertIsNone(nemo._load_head(weight_AD))
+                source.write_text("Unknown kernel")
+                with self.assertWarnsRegex(UserWarning, "Unknown vocabulary kernel"):
+                    self.assertIsNone(nemo._load_head(weight_AD))
 
 
 def _unit(x_BHK: np.ndarray) -> np.ndarray:
