@@ -1,4 +1,10 @@
-# THIS REPOSITORY HAS BEEN ARCHIVED. See https://github.com/p-e-w/heretic/issues/601 for more information.
+## Apple Silicon
+
+This fork adds [Heretic for MLX](mlx/README.md), a standalone MLX-LM implementation
+of arbitrary-rank ablation and the Optuna search. Start in `mlx/` for the
+Apple Silicon version. The original PyTorch project remains at the repository root.
+
+The [upstream repository](https://github.com/p-e-w/heretic/issues/601) is archived.
 
 <div align="center">
 

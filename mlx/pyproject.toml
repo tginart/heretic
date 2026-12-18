@@ -1,0 +1,32 @@
+[project]
+name = "heretic-mlx"
+version = "0.1.0"
+description = "Heretic arbitrary-rank ablation for Apple Silicon"
+requires-python = ">=3.11"
+license = "AGPL-3.0-or-later"
+readme = "README.md"
+dependencies = [
+    "mlx>=0.32.5,<0.33",
+    "mlx-lm>=0.32.2,<0.33",
+    "numpy>=2",
+    "jinja2>=3",
+    "optuna>=5,<6",
+    "datasets>=4,<6",
+    "pydantic>=2,<3",
+]
+
+[project.scripts]
+heretic-mlx = "heretic_mlx.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.12,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv]
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
+[tool.ruff.lint.isort]
+known-third-party = ["mlx", "mlx_lm"]
+
+[tool.ty.environment]
+python-version = "3.11"

@@ -91,3 +91,7 @@ explicit = true
 
 [tool.uv.build-backend]
 module-name = "heretic"
+
+# The Apple Silicon project has its own dependencies and type check.
+[tool.ty.src]
+exclude = ["mlx"]
