@@ -1,8 +1,9 @@
 ## Apple Silicon
 
 This fork adds [Heretic for MLX](mlx/README.md), a standalone MLX-LM implementation
-of arbitrary-rank ablation and the Optuna search. Start in `mlx/` for the
-Apple Silicon version. The original PyTorch project remains at the repository root.
+of arbitrary-rank ablation and the Optuna search. It also supports the local
+[Mistral 5 Nano MLX checkpoint](mlx/README.md#mistral-5-nano-on-apple-silicon).
+The original PyTorch project remains at the repository root.
 
 The [upstream repository](https://github.com/p-e-w/heretic/issues/601) is archived.
 

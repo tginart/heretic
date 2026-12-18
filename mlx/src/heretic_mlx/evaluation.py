@@ -13,10 +13,10 @@ import mlx.core as mx
 from jinja2 import TemplateError
 from mlx import nn
 from mlx_lm import batch_generate
-from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from .config import Prompt, Settings, Sources, load_prompts
-from .model import Tokens, last_token, prefill_batches
+from .model import Tokenizer, Tokens, last_token, prefill_batches
+from .nemochonk import NemoChonk
 
 # B: batch, N: prompts, L: sequence, V: vocabulary
 
@@ -28,9 +28,7 @@ class Prompter:
     Output: Tokenized prompts and greedy responses.
     """
 
-    def __init__(
-        self, model: nn.Module, tokenizer: TokenizerWrapper, settings: Settings
-    ):
+    def __init__(self, model: nn.Module, tokenizer: Tokenizer, settings: Settings):
         self.model = model
         self.tokenizer = tokenizer
         self.settings = settings
@@ -52,7 +50,23 @@ class Prompter:
     def responses(
         self, tokens: Tokens, *, skip_special_tokens: bool = False
     ) -> list[str]:
+        """
+        Purpose: Generate greedy responses with the decoder's native cache format.
+        Input: Token IDs and the special token policy.
+        Output: One response per prompt in input order.
+        """
         limit = self.settings.batch_limit
+        if isinstance(self.model, NemoChonk):
+            texts = []
+            for start in range(0, len(tokens), limit):
+                ids = self.model.generate(
+                    tokens[start : start + limit], self.settings.max_response_length
+                )
+                texts.extend(
+                    self._decode(row, skip_special_tokens=skip_special_tokens)
+                    for row in ids
+                )
+            return texts
         result = batch_generate(
             self.model,
             self.tokenizer,
@@ -65,10 +79,12 @@ class Prompter:
         if not skip_special_tokens:
             return result.texts
         assert result.token_ids is not None
-        return [
-            self.tokenizer.decode(ids, skip_special_tokens=True)
-            for ids in result.token_ids
-        ]
+        return [self._decode(ids, skip_special_tokens=True) for ids in result.token_ids]
+
+    def _decode(self, ids: list[int], *, skip_special_tokens: bool) -> str:
+        text = self.tokenizer.decode(ids, skip_special_tokens=skip_special_tokens)
+        assert isinstance(text, str)
+        return text
 
     def _render(self, prompt: Prompt) -> str:
         system, user = prompt
@@ -78,12 +94,14 @@ class Prompter:
         elif system:
             user = system + "\n\n" + user
         messages.append({"role": "user", "content": user})
-        return self.tokenizer.apply_chat_template(
+        text = self.tokenizer.apply_chat_template(
             messages,
             tokenize=False,
             add_generation_prompt=True,
             strftime_now=_fixed_date,
         )
+        assert isinstance(text, str)
+        return text
 
     def _detect_prefix(self) -> str:
         """
@@ -146,8 +164,11 @@ class Evaluator:
         for tokens_BL, ends_B in prefill_batches(
             self.controls, self.prompter.settings.batch_limit
         ):
-            logits_BLV = self.prompter.model(tokens_BL)
-            logits_BV = last_token(logits_BLV, ends_B).astype(mx.float32)
+            model = self.prompter.model
+            if isinstance(model, NemoChonk):
+                logits_BV = model(tokens_BL, ends_B=ends_B)[:, 0]
+            else:
+                logits_BV = last_token(model(tokens_BL), ends_B).astype(mx.float32)
             probs_BV = nn.log_softmax(logits_BV, axis=-1)
             mx.eval(probs_BV)
             chunks.append(probs_BV)

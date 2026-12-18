@@ -1,0 +1,7 @@
+# Short benchmark with the default rank, optimizer and 400/400 + 100/100 prompts.
+# End the thought block before the response that the keyword scorer checks.
+response_prefix = "[THINK][/THINK]"
+seed = 42
+batch_size = 8
+n_trials = 2
+n_startup_trials = 1

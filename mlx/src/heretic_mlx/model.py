@@ -14,12 +14,16 @@ from tempfile import TemporaryDirectory
 from typing import cast
 
 import mlx.core as mx
+import mlx_lm
 import numpy as np
 from mlx import nn
+from mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_lm.tuner.lora import LoRALinear
+from transformers import PreTrainedTokenizerFast
 
 from .ara import ModuleIO, Parameters, fit_adapter
 from .config import ARASettings
+from .nemochonk import NemoChonk, load_nemochonk
 
 # B: batch, L: length, N: prompts, I/O: input/output, R: rank, D: features
 PROJECTIONS = (
@@ -31,6 +35,12 @@ PROJECTIONS = (
     ("mlp", "down_proj"),
     ("feed_forward", "w2"),
 )
+NEMO_PROJECTIONS = (
+    ("attention", "wo"),
+    ("feed_forward", "w2"),
+    ("feed_forward", "routed_expert_up_proj"),
+)
+Tokenizer = TokenizerWrapper | PreTrainedTokenizerFast
 Tokens = list[list[int]]
 Capture = dict[str, ModuleIO]
 Adapters = dict[str, LoRALinear]
@@ -45,17 +55,37 @@ class Projection:
     base: nn.Linear | nn.QuantizedLinear
 
 
+def load_model(
+    model_id: str, adapter_path: Path | None = None
+) -> tuple[nn.Module, Tokenizer]:
+    """
+    Purpose: Select the local Mistral 5 decoder or the standard MLX-LM loader.
+    Input: A checkpoint path or model ID and an optional adapter directory.
+    Output: The model and its tokenizer.
+    """
+    path = Path(model_id).expanduser()
+    if (path / "config.json").is_file():
+        config = json.loads((path / "config.json").read_text())
+        if config.get("model_type") == "nemochonk":
+            return load_nemochonk(path, config, adapter_path)
+    return mlx_lm.load(
+        model_id, adapter_path=str(adapter_path) if adapter_path else None
+    )[:2]
+
+
 def projections(model: nn.Module) -> list[Projection]:
     """
     Purpose: Find attention and feed-forward output projections in decoder order.
-    Input: A dense MLX-LM decoder with a layers property.
-    Output: References to the two supported projections per layer.
+    Input: A supported decoder with a layers property.
+    Output: References to all supported projections per layer.
     """
     names = {id(module): name for name, module in model.named_modules()}
     targets = []
+    nemo = isinstance(model, NemoChonk)
+    paths = NEMO_PROJECTIONS if nemo else PROJECTIONS
     for index, layer in enumerate(model.layers):
         found = []
-        for parent_key, key in PROJECTIONS:
+        for parent_key, key in paths:
             parent = layer.get(parent_key)
             if parent is None or key not in parent:
                 continue
@@ -63,10 +93,13 @@ def projections(model: nn.Module) -> list[Projection]:
             if not isinstance(base, (nn.Linear, nn.QuantizedLinear)):
                 raise TypeError(f"Unsupported projection: {names[id(base)]}")
             found.append(Projection(index, names[id(base)], parent, key, base))
-        if len(found) != 2 or found[-1].key not in ("down_proj", "w2"):
+        if nemo:
+            assert found and found[0].key == "wo"
+        elif len(found) != 2 or found[-1].key not in ("down_proj", "w2"):
             raise ValueError(
                 f"Layer {index} needs a supported attention and dense MLP projection. "
-                f"Found {[target.path for target in found]}. MoE is unsupported."
+                f"Found {[target.path for target in found]}. "
+                "Only Mistral 5 Nano supports MoE."
             )
         targets.extend(found)
     if not targets:

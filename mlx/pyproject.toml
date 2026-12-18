@@ -6,13 +6,14 @@ requires-python = ">=3.11"
 license = "AGPL-3.0-or-later"
 readme = "README.md"
 dependencies = [
-    "mlx>=0.32.5,<0.33",
-    "mlx-lm>=0.32.2,<0.33",
+    "mlx>=0.32.3,<0.33",
+    "mlx-lm>=0.32.0,<0.33",
     "numpy>=2",
     "jinja2>=3",
     "optuna>=5,<6",
     "datasets>=4,<6",
     "pydantic>=2,<3",
+    "transformers>=5.17,<6",
 ]
 
 [project.scripts]

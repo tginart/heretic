@@ -146,17 +146,19 @@ dependencies = [
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "optuna" },
     { name = "pydantic" },
+    { name = "transformers" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=4,<6" },
     { name = "jinja2", specifier = ">=3" },
-    { name = "mlx", specifier = ">=0.32.5,<0.33" },
-    { name = "mlx-lm", specifier = ">=0.32.2,<0.33" },
+    { name = "mlx", specifier = ">=0.32.3,<0.33" },
+    { name = "mlx-lm", specifier = ">=0.32.0,<0.33" },
     { name = "numpy", specifier = ">=2" },
     { name = "optuna", specifier = ">=5,<6" },
     { name = "pydantic", specifier = ">=2,<3" },
+    { name = "transformers", specifier = ">=5.17,<6" },
 ]
 
 [[package]]

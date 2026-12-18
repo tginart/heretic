@@ -12,7 +12,6 @@ import secrets
 from contextlib import AbstractContextManager
 from pathlib import Path
 
-import mlx_lm
 import optuna
 from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
@@ -21,7 +20,7 @@ from optuna.trial import TrialState
 from .ara import Parameters, suggest_parameters
 from .config import Settings, load_settings
 from .evaluation import Evaluator, Prompter
-from .model import Adapters, adapted, capture, projections, save_adapter
+from .model import Adapters, adapted, capture, load_model, projections, save_adapter
 
 
 def main() -> None:
@@ -106,7 +105,7 @@ def run(
     """
     seed = settings.seed
     assert seed is not None
-    model, tokenizer = mlx_lm.load(model_id)[:2]
+    model, tokenizer = load_model(model_id)
     model.eval()
     targets = projections(model)
     prompter = Prompter(model, tokenizer, settings)

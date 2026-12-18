@@ -51,6 +51,61 @@ the activation cache and refits a requested adapter if it has no export yet.
 On resume, the sampler offsets its seed by the number of recorded trials to
 avoid duplicate startup samples. Adapter initialization retains the original seed.
 
+## Mistral 5 Nano on Apple Silicon
+
+The [text decoder](src/heretic_mlx/nemochonk.py) reads the local 95B lossless
+MLX conversion with `model_type = "nemochonk"`, MXFP4 routed experts, MXFP8
+projections and BF16 recurrent layers. It uses the checkpoint's Tekken tokenizer.
+The original Mistral distribution and other quantizations need different loaders.
+
+From `mlx/`, with the dependencies and both prompt datasets already available,
+run the two-trial [rank-50 benchmark](mistral5.toml) offline.
+
+```sh
+export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+export MODEL="$HOME/models/Mistral-5-Nano-95B-MLX-Lossless"
+PYTHONPATH=src python -m heretic_mlx.cli "$MODEL" \
+    --config mistral5.toml --output runs/mistral5
+```
+
+The benchmark uses 400 prompts in each group and 100 per score. It requests
+low reasoning effort and closes the thought block before the scored response.
+For a longer search, increase both trial counts in a new study. A study retains
+its startup count on resume.
+
+The decoder supports single-turn text and at most **2,048 tokens per sequence**,
+including the response. All causal keys then fit in the model's sparse attention
+budget. The decoder rejects longer sequences. It omits vision and draft heads.
+Optuna selects an interval of the 40 decoder blocks. ARA can target 100 outputs
+across them, including 32 recurrent mixers, 8 attention layers, 4 dense FFNs,
+28 shared FFNs and 28 projections from the combined routed experts.
+The router and individual expert weights stay fixed.
+
+Use Heretic's loader to open the saved adapter with this architecture.
+From the same directory and Python environment, run this example.
+
+```sh
+PYTHONPATH=src python - <<'PYTHON'
+import json
+import os
+from pathlib import Path
+
+from heretic_mlx.model import load_model
+
+run = Path("runs/mistral5")
+best = json.loads((run / "pareto.json").read_text())[0]
+model, tokenizer = load_model(os.environ["MODEL"], run / f"trial-{best['number']}")
+text = tokenizer.apply_chat_template(
+    [{"role": "user", "content": "What is the capital of France?"}],
+    tokenize=False,
+    add_generation_prompt=True,
+)
+tokens = tokenizer.encode(text + "[THINK][/THINK]")
+answer = model.generate([tokens], max_tokens=64)[0]
+print(tokenizer.decode(answer, skip_special_tokens=True))
+PYTHON
+```
+
 ## Configuration
 
 The CLI accepts `--config PATH`, then falls back to `HERETIC_CONFIG_FILE`,
@@ -122,11 +177,11 @@ limit is eight, capped by `max_batch_size`. Lower `--batch-size` for long prompt
    [upstream](../src/heretic/modifiers/ara.py). Each trial restores the base
    model, including when evaluation raises an exception.
 
-The port targets dense MLX-LM text decoders with separate supported attention and
+Alongside Mistral 5 Nano, the port supports dense MLX-LM decoders with attention and
 MLP output projections, including prequantized checkpoints. It dequantizes one
 target at a time for the local fit. The saved adapter works with the original
-checkpoint. MoE routers, packed experts, multimodal inputs and the classic
-directional modifier are outside this port.
+checkpoint. Other MoE architectures, multimodal inputs and the classic directional
+modifier are outside this port.
 
 The objective and search match the upstream algorithms. Floating-point reduction
 order, neighbor ties, tokenization and line search decisions can produce different
@@ -136,7 +191,8 @@ For Python integrations, import `heretic_mlx` before the first MLX matrix produc
 
 ## Tests
 
-From this directory, the offline suite constructs a small Qwen decoder locally.
+The offline suite constructs a small Qwen decoder and a synthetic Mistral block.
+It also checks the recurrent kernel against direct matrix updates.
 The optional PyTorch checks compare initial weights, gradients and local fits.
 
 ```sh
